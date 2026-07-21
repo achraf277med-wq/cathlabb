@@ -1,0 +1,234 @@
+"""
+Couche d'accès à la base de données SQLite pour CathLab Manager.
+Gère la création du schéma, les migrations légères et les seed data.
+"""
+
+from __future__ import annotations
+
+import sqlite3
+from pathlib import Path
+from typing import Any, Iterable
+
+APP_DIR = Path.home() / "CathLabManager"
+APP_DIR.mkdir(parents=True, exist_ok=True)
+DB_PATH = APP_DIR / "cathlab.db"
+
+SCHEMA = """
+PRAGMA foreign_keys = ON;
+
+CREATE TABLE IF NOT EXISTS Users (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    username TEXT UNIQUE NOT NULL,
+    password_hash TEXT NOT NULL,
+    role TEXT NOT NULL DEFAULT 'operator',
+    created_at TEXT DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS Doctors (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    full_name TEXT UNIQUE NOT NULL,
+    role TEXT DEFAULT '',
+    active INTEGER DEFAULT 1
+);
+
+CREATE TABLE IF NOT EXISTS Nurses (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    full_name TEXT UNIQUE NOT NULL,
+    active INTEGER DEFAULT 1
+);
+
+CREATE TABLE IF NOT EXISTS Manipulators (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    full_name TEXT UNIQUE NOT NULL,
+    active INTEGER DEFAULT 1
+);
+
+CREATE TABLE IF NOT EXISTS Patients (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    last_name TEXT NOT NULL,
+    first_name TEXT NOT NULL,
+    birth_date TEXT,
+    sex TEXT,
+    dossier_number TEXT,
+    created_at TEXT DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS Materials (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    category TEXT NOT NULL,      -- Desilets, Catheters diag, Catheters guides, Guides,
+                                  -- Ballons, Ballons NC, Stents, Microcatheters, Produits
+    name TEXT NOT NULL,
+    reference TEXT,
+    size TEXT,
+    manufacturer TEXT,
+    quantity INTEGER NOT NULL DEFAULT 0,
+    alert_threshold INTEGER NOT NULL DEFAULT 5,
+    unit_price REAL DEFAULT 0,
+    created_at TEXT DEFAULT (datetime('now')),
+    UNIQUE(category, name, reference, size)
+);
+
+CREATE TABLE IF NOT EXISTS Procedures (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    patient_id INTEGER NOT NULL REFERENCES Patients(id) ON DELETE CASCADE,
+    procedure_uid TEXT UNIQUE,          -- ID interne affiché sur la fiche
+    proc_date TEXT NOT NULL,
+    proc_time TEXT,
+    room TEXT,
+    operator_id INTEGER REFERENCES Doctors(id),
+    assistant_id INTEGER REFERENCES Doctors(id),
+    nurse_id INTEGER REFERENCES Nurses(id),
+    manipulator_id INTEGER REFERENCES Manipulators(id),
+    indication TEXT,             -- STEMI, NSTEMI, Angor stable, SCA, Pre-op, Controle, Autre
+    indication_other TEXT,
+    proc_type TEXT,              -- Coronarographie, PCI, PCI primaire, PCI secondaire, FFR, IVUS, OCT
+    approach TEXT,               -- Radial droit/gauche, Femoral droit/gauche
+    notes TEXT,
+    created_at TEXT DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS ProcedureMaterials (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    procedure_id INTEGER NOT NULL REFERENCES Procedures(id) ON DELETE CASCADE,
+    material_id INTEGER NOT NULL REFERENCES Materials(id),
+    quantity INTEGER NOT NULL DEFAULT 1,
+    lot_number TEXT,
+    UNIQUE(procedure_id, material_id, lot_number)
+);
+
+CREATE TABLE IF NOT EXISTS StockMovements (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    material_id INTEGER NOT NULL REFERENCES Materials(id) ON DELETE CASCADE,
+    movement_type TEXT NOT NULL,   -- IN, OUT, ADJUST
+    quantity INTEGER NOT NULL,
+    reason TEXT,
+    procedure_id INTEGER REFERENCES Procedures(id),
+    created_at TEXT DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS Settings (
+    key TEXT PRIMARY KEY,
+    value TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_materials_category ON Materials(category);
+CREATE INDEX IF NOT EXISTS idx_procedures_date ON Procedures(proc_date);
+CREATE INDEX IF NOT EXISTS idx_patients_name ON Patients(last_name, first_name);
+"""
+
+DEFAULT_SETTINGS = {
+    "hospital_name": "Centre Hospitalo-universitaire HASSANI Abdelkader",
+    "service_name": "Service de cardiologie",
+    "unit_name": "Unite de cardiologie interventionnelle",
+    "chief_of_service": "Dr BENDAOUD.L",
+    "logo_path": "assets/logo.jpeg",
+    "next_procedure_seq": "1",
+}
+
+DEFAULT_CATEGORIES_SEED: list[tuple[str, str, str, str, str, int, int]] = [
+    # category, name, reference, size, manufacturer, quantity, alert_threshold
+    ("Desilets", "Desilet radial", "", "6F", "Terumo", 20, 5),
+    ("Desilets", "Desilet femoral", "", "6F", "Terumo", 20, 5),
+
+    ("Catheters diagnostiques", "Impulse FL3.5 (Femoral Left 3.5)", "GTIN 08714729214007", "5F / 100cm", "Boston Scientific", 10, 5),
+    ("Catheters diagnostiques", "Impulse FR4 (Femoral Right 4)", "GTIN 08714729213178", "5F / 100cm", "Boston Scientific", 10, 5),
+
+    ("Catheters guides", "EBU 3.5", "", "6F", "Medtronic", 10, 5),
+    ("Catheters guides", "JR4", "", "6F", "Medtronic", 10, 5),
+    ("Catheters guides", "JL4", "", "6F", "Medtronic", 10, 5),
+
+    ("Guides", "Starter J Curved Fixed Core 0.035in x 150cm", "GTIN 08714729743040", "0.035in / 150cm", "Boston Scientific (Lake Region)", 15, 5),
+    ("Guides", "Guide coronaire 0.014in workhorse", "", "0.014in", "Abbott / Medtronic", 15, 5),
+
+    ("Ballons", "Maverick2 Monorail PTCA 2.0x12mm", "GTIN 08714729369967", "2.0mm x 12mm", "Boston Scientific", 8, 5),
+    ("Ballons", "Maverick2 Monorail PTCA 2.0x20mm", "", "2.0mm x 20mm", "Boston Scientific", 6, 5),
+
+    ("Ballons NC", "NC Quantum Apex 3.0x12mm", "", "3.0mm x 12mm", "Boston Scientific", 6, 5),
+    ("Ballons NC", "NC Quantum Apex 3.5x12mm", "", "3.5mm x 12mm", "Boston Scientific", 6, 5),
+
+    ("Stents", "Stent LEPU Partner 2.5x36mm", "", "2.5mm x 36mm", "Lepu Medical", 6, 5),
+    ("Stents", "Stent Promus Elite 2.75x38mm", "", "2.75mm x 38mm", "Boston Scientific", 6, 5),
+
+    ("Microcatheters", "Microcatheter support 1.7F", "", "1.7F / 150cm", "-", 4, 5),
+
+    ("Produits", "Produit de contraste iode", "", "100ml", "-", 30, 10),
+    ("Produits", "Heparine", "", "5000 UI", "-", 20, 5),
+]
+
+
+def get_connection() -> sqlite3.Connection:
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON;")
+    return conn
+
+
+def init_db(seed: bool = True) -> None:
+    """Crée le schéma s'il n'existe pas et insère les données par défaut."""
+    conn = get_connection()
+    try:
+        conn.executescript(SCHEMA)
+        for key, value in DEFAULT_SETTINGS.items():
+            conn.execute(
+                "INSERT OR IGNORE INTO Settings(key, value) VALUES (?, ?)", (key, value)
+            )
+        if seed:
+            cur = conn.execute("SELECT COUNT(*) AS c FROM Materials")
+            if cur.fetchone()["c"] == 0:
+                conn.executemany(
+                    """INSERT OR IGNORE INTO Materials
+                       (category, name, reference, size, manufacturer, quantity, alert_threshold)
+                       VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                    DEFAULT_CATEGORIES_SEED,
+                )
+            cur = conn.execute("SELECT COUNT(*) AS c FROM Doctors")
+            if cur.fetchone()["c"] == 0:
+                conn.executemany(
+                    "INSERT OR IGNORE INTO Doctors(full_name, role) VALUES (?, ?)",
+                    [
+                        ("Dr BENDAOUD.L", "Chef de service"),
+                        ("Pr MEGHACHOU.K", "Assistant"),
+                        ("Dr GUENFOUD.F", "Assistant"),
+                        ("Dr ABBOU.A", "Assistant"),
+                        ("Dr HADJOUNI.H", "Assistant"),
+                        ("Dr NACER.C", "Assistant"),
+                        ("Dr MEGACHOU.S", "Assistant"),
+                        ("Dr BELARBI.Z", "Assistant"),
+                        ("DR MESSAFEUR B.E.L", "Resident"),
+                        ("DR MELAB.S.A.E.M", "Resident"),
+                        ("DR HARRACHE A.O", "Resident"),
+                        ("DR MOSTEFAOUI.K", "Resident"),
+                        ("DR CHERKI C.E.D.B", "Resident"),
+                        ("DR DENNOUNE.R", "Resident"),
+                        ("DR TEDJINI.R", "Resident"),
+                        ("DR MESSAL.O", "Resident"),
+                        ("DR BENAHMED-DAIDJ.A", "Resident"),
+                    ],
+                )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def execute(query: str, params: Iterable[Any] = ()) -> int:
+    conn = get_connection()
+    try:
+        cur = conn.execute(query, params)
+        conn.commit()
+        return cur.lastrowid
+    finally:
+        conn.close()
+
+
+def query(query_str: str, params: Iterable[Any] = ()) -> list[sqlite3.Row]:
+    conn = get_connection()
+    try:
+        cur = conn.execute(query_str, params)
+        return cur.fetchall()
+    finally:
+        conn.close()
+
+
+def query_one(query_str: str, params: Iterable[Any] = ()) -> sqlite3.Row | None:
+    rows = query(query_str, params)
+    return rows[0] if rows else None
